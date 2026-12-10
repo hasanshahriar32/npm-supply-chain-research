@@ -74,6 +74,8 @@ The default compile-script invocation builds the anonymous entry point; `--both`
 
 ## Project layout
 
+The [Maintainer Lens VS Code extension](maintainer-lens/README.md) turns the npm dependency path research into a tool for inspecting advisory findings while editing `package.json`. Its [implementation plan](docs/maintainer-lens-vscode-implementation-plan.md) and [architecture decisions](docs/maintainer-lens-architecture-decisions.md) track the product work.
+
 | Location | Purpose |
 |---|---|
 | [manuscript/](manuscript/README.md) | IEEE LaTeX source, both PDFs, figures, bibliography and build tools |

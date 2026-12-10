@@ -1,0 +1,67 @@
+{
+  "name": "maintainer-lens",
+  "displayName": "Maintainer Lens",
+  "description": "Inspect npm advisory findings and trace their dependency paths from package.json.",
+  "version": "0.2.0",
+  "publisher": "hasanshahriar32",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/hasanshahriar32/npm-supply-chain-research.git", "directory": "maintainer-lens" },
+  "engines": { "vscode": "^1.95.0" },
+  "categories": ["Linters", "Visualization"],
+  "main": "./dist/extension.cjs",
+  "activationEvents": ["onLanguage:json", "onLanguage:jsonc"],
+  "capabilities": { "untrustedWorkspaces": { "supported": "limited", "description": "Local analysis is available. Online advisory checks require a trusted workspace." }, "virtualWorkspaces": false },
+  "contributes": {
+    "commands": [
+      { "command": "maintainerLens.inspect", "title": "Inspect Current Manifest", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.checkOnline", "title": "Check Locked Dependencies with OSV", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.enrichThreatContext", "title": "Refresh CVE Context from CISA and FIRST", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.loadSnapshot", "title": "Load Offline Advisory Snapshot", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.exportAdvisorySnapshot", "title": "Save Offline Advisory Snapshot", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.clearSnapshot", "title": "Clear Offline Advisory Snapshot", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.openLockEntry", "title": "Open Affected Lockfile Entry", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.openPaths", "title": "Open Dependency Graph", "category": "Maintainer Lens", "icon": "$(type-hierarchy-sub)" },
+      { "command": "maintainerLens.exportEvidence", "title": "Export Manifest Evidence", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.checkProposed", "title": "Check Proposed Dependency", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.reviewUpgrade", "title": "Review Dependency Upgrade", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.saveBaseline", "title": "Save Comparison Baseline", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.compareBaseline", "title": "Compare With Saved Baseline", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.reviewPlans", "title": "Compare Maintainer Review Plans", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.exportMaintainers", "title": "Export Maintainer Observations", "category": "Maintainer Lens" },
+      { "command": "maintainerLens.workspaceFindings", "title": "Show Workspace Findings", "category": "Maintainer Lens" }
+    ],
+    "configuration": {
+      "title": "Maintainer Lens",
+      "properties": {
+        "maintainerLens.diagnosticMinScore": { "type": "number", "minimum": 0, "maximum": 10, "default": 7, "description": "Minimum CVSS base score for a warning in the Problems panel." },
+        "maintainerLens.showUncheckedHints": { "type": "boolean", "default": true, "description": "Show inline hints for unchecked versions and unresolved lockfile paths." }
+      }
+    },
+    "menus": {
+      "editor/title": [ { "command": "maintainerLens.openPaths", "when": "resourceFilename == package.json", "group": "navigation" } ],
+      "commandPalette": [
+        { "command": "maintainerLens.inspect", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.checkOnline", "when": "resourceFilename == package.json && isWorkspaceTrusted" },
+        { "command": "maintainerLens.enrichThreatContext", "when": "resourceFilename == package.json && isWorkspaceTrusted" },
+        { "command": "maintainerLens.exportEvidence", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.exportAdvisorySnapshot", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.openPaths", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.checkProposed", "when": "resourceFilename == package.json && isWorkspaceTrusted" },
+        { "command": "maintainerLens.reviewUpgrade", "when": "resourceFilename == package.json && isWorkspaceTrusted" },
+        { "command": "maintainerLens.saveBaseline", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.compareBaseline", "when": "resourceFilename == package.json" },
+        { "command": "maintainerLens.openLockEntry", "when": "resourceFilename == package.json" }
+      ]
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "esbuild src/extension.ts --bundle --platform=node --target=node20 --format=cjs --main-fields=module,main --legal-comments=eof --external:vscode --outfile=dist/extension.cjs && esbuild src/path-view.ts --bundle --platform=browser --target=es2022 --format=iife --legal-comments=eof --outfile=dist/path-view.js && node scripts/notices.cjs",
+    "test": "npm run build:engine && node --test test/*.test.cjs",
+    "build:engine": "esbuild src/engine.ts src/advisories.ts src/path-model.ts src/workflows.ts src/registry.ts --bundle --platform=node --target=node20 --format=cjs --main-fields=module,main --outdir=dist --out-extension:.js=.cjs",
+    "vscode:prepublish": "npm run check && npm run build",
+    "package:vsix": "npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --no-dependencies"
+  },
+  "dependencies": { "@brightsec/cvss": "1.4.4", "cytoscape": "3.35.1", "jsonc-parser": "3.3.1", "semver": "7.8.6" },
+  "devDependencies": { "@types/node": "22.20.7", "@types/semver": "7.8.0", "@types/vscode": "1.95.0", "esbuild": "0.28.2", "typescript": "5.9.3" }
+}

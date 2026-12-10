@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Maintainer Lens Maintainer Snapshot Version 1",
+  "type": "object",
+  "required": ["schemaVersion", "observedAt", "memberships"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "observedAt": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "memberships": {
+      "type": "array", "maxItems": 30000,
+      "items": {
+        "type": "object", "required": ["name", "version", "accounts"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "version": { "type": "string", "minLength": 1 },
+          "accounts": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._~-]{0,213}$" } }
+        }
+      }
+    }
+  }
+}
