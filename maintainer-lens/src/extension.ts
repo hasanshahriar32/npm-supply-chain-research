@@ -93,7 +93,7 @@ function rowLines(row: DeclarationResult): string[] {
       if (context.epss) lines.push(`${cve} FIRST EPSS: ${(context.epss.probability * 100).toFixed(2)}% estimated exploitation activity over 30 days (${context.epss.date}).`);
     }
     lines.push(`Lockfile location: ${occurrence.location}`, `Source: ${check.source}   Observed: ${check.observedAt}`);
-    lines.push(`Path: ${path.map(edge => `${edge.name} (${edge.to})`).join(' → ')}`);
+    lines.push(`Path: ${path.map(edge => `${edge.name} (${edge.to}${edge.overriddenFrom ? `, override from ${edge.overriddenFrom}` : ''})`).join(' → ')}`);
   }
   if (issues.length) lines.push('', ...issues.map(issue => `${issue.name ? `${issue.name}: ` : ''}${issue.reason}`));
   if (unchecked) lines.push('Unchecked versions may have missing advisory data or an unsupported registry identity.');

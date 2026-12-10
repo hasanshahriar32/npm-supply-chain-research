@@ -103,3 +103,93 @@ test('offline snapshots distinguish missing subjects from an explicit empty chec
   assert.deepEqual(checks.get('other@1.0.0').advisories.map(item => [item.id, item.score]), [['CVE-EXAMPLE', 8.1]]);
   assert.throws(() => snapshot([{ name: 'pkg', version: '^1.0.0', advisories: [] }]), /invalid package coordinate/);
 });
+
+test('resolves npm overrides across simple, version-scoped, nested, $reference, and alias rules', () => {
+  const root = {
+    name: 'app',
+    dependencies: { express: '^4.18.0', parent: '^1.0.0', compat: '^1.0.0', glob: '^10.0.0' },
+    overrides: {
+      'qs@^6.11.0': '6.16.0',
+      parent: { '.': '^1.0.0', leaf: '$glob', aliasTarget: 'npm:@example/replacement' },
+      compat: { sub: '2.0.0' },
+    },
+  };
+  const lock = locked(root, {
+    'node_modules/express': published('express', '4.19.0', { dependencies: { qs: '^6.11.0', 'old-qs': '^1.0.0' } }),
+    'node_modules/qs': published('qs', '6.16.0'),
+    'node_modules/old-qs': published('old-qs', '1.0.0', { dependencies: { qs: '^6.10.0' } }),
+    'node_modules/old-qs/node_modules/qs': published('qs', '6.10.3'),
+    'node_modules/parent': published('parent', '1.2.0', { dependencies: { leaf: '^8.0.0', aliasTarget: '^1.0.0' } }),
+    'node_modules/leaf': published('leaf', '10.3.0'),
+    'node_modules/aliasTarget': published('@example/replacement', '3.0.0', { name: '@example/replacement' }),
+    'node_modules/compat': published('compat', '1.0.0', { dependencies: { sub: '^1.0.0' } }),
+    'node_modules/sub': published('sub', '2.0.0'),
+    'node_modules/glob': published('glob', '10.4.0'),
+  });
+  const graph = resolveNpm(document(root), lock);
+  assert.equal(graph.status, 'complete');
+  assert.equal(graph.occurrences.get('node_modules/qs').version, '6.16.0');
+  assert.equal(graph.occurrences.get('node_modules/old-qs/node_modules/qs').version, '6.10.3');
+  assert.equal(graph.occurrences.get('node_modules/leaf').version, '10.3.0');
+  assert.equal(graph.occurrences.get('node_modules/aliasTarget').name, '@example/replacement');
+  assert.equal(graph.occurrences.get('node_modules/sub').version, '2.0.0');
+  const qsEdge = graph.edges.find(edge => edge.from === 'node_modules/express' && edge.name === 'qs');
+  assert.equal(qsEdge.spec, '6.16.0');
+  assert.equal(qsEdge.overriddenFrom, '^6.11.0');
+});
+
+test('propagates narrowed override context across converging paths and flags stale or conflicting overrides', () => {
+  const root = {
+    name: 'app',
+    dependencies: { shared: '^1.0.0', wrapper: '^1.0.0' },
+    overrides: { wrapper: { shared: { leaf: '2.0.0' } } },
+  };
+  const lock = locked(root, {
+    'node_modules/wrapper': published('wrapper', '1.0.0', { dependencies: { shared: '^1.0.0' } }),
+    'node_modules/shared': published('shared', '1.0.0', { dependencies: { leaf: '^1.0.0' } }),
+    'node_modules/leaf': published('leaf', '2.0.0'),
+  });
+  const graph = resolveNpm(document(root), lock);
+  assert.equal(graph.status, 'complete');
+  assert.equal(graph.occurrences.get('node_modules/leaf').version, '2.0.0');
+
+  const stale = resolveNpm(document({ ...root, overrides: { wrapper: { shared: { leaf: '3.0.0' } } } }), lock);
+  assert.equal(stale.status, 'partial');
+  assert.equal(stale.issues.length, 1);
+
+  const conflictRoot = {
+    name: 'app',
+    dependencies: { a: '^1.0.0', b: '^1.0.0' },
+    overrides: { a: { shared: { leaf: '1.0.0' } }, b: { shared: { leaf: '2.0.0' } } },
+  };
+  const conflictLock = locked(conflictRoot, {
+    'node_modules/a': published('a', '1.0.0', { dependencies: { shared: '^1.0.0' } }),
+    'node_modules/b': published('b', '1.0.0', { dependencies: { shared: '^1.0.0' } }),
+    'node_modules/shared': published('shared', '1.0.0', { dependencies: { leaf: '^1.0.0' } }),
+    'node_modules/leaf': published('leaf', '1.0.0'),
+  });
+  const conflictGraph = resolveNpm(document(conflictRoot), conflictLock);
+  assert.equal(conflictGraph.status, 'partial');
+  assert.ok(conflictGraph.issues.some(issue => issue.reason.includes('Conflicting npm overrides')));
+});
+
+test('allows devOptional occurrences on dev paths while rejecting them on prod paths', () => {
+  const root = {
+    name: 'app',
+    dependencies: { prodPkg: '^1.0.0' },
+    devDependencies: { devPkg: '^1.0.0' },
+  };
+  const lock = locked(root, {
+    'node_modules/prodPkg': published('prodPkg', '1.0.0'),
+    'node_modules/devPkg': published('devPkg', '1.0.0', { dev: true, dependencies: { sharedDevOpt: '^1.0.0' } }),
+    'node_modules/sharedDevOpt': published('sharedDevOpt', '1.0.0', { devOptional: true }),
+  });
+  assert.equal(resolveNpm(document(root), lock).status, 'complete');
+
+  const prodBad = locked(root, {
+    'node_modules/prodPkg': published('prodPkg', '1.0.0', { dependencies: { sharedDevOpt: '^1.0.0' } }),
+    'node_modules/devPkg': published('devPkg', '1.0.0', { dev: true }),
+    'node_modules/sharedDevOpt': published('sharedDevOpt', '1.0.0', { devOptional: true }),
+  });
+  assert.equal(resolveNpm(document(root), prodBad).status, 'partial');
+});

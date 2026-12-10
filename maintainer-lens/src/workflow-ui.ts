@@ -155,10 +155,12 @@ export function registerWorkflows(context: vscode.ExtensionContext, service: Ser
       const occurrence = edge && graph.occurrences.get(edge.to);
       return occurrence?.publicRegistry ? [{ label: declaration.name, description: `Locked ${occurrence.version}`, declaration, occurrence }] : [];
     });
+    if (!eligible.length) throw new Error('No direct public npm dependencies are available to review.');
     const picked = await vscode.window.showQuickPick(eligible, { placeHolder: 'Choose a direct public dependency to check with npm and OSV' });
     if (!picked) return;
     const { declaration, occurrence } = picked;
-    const spec = registrySpec(declaration.name, declaration.spec)!;
+    const spec = registrySpec(declaration.name, declaration.spec);
+    if (!spec) throw new Error('The selected dependency uses an unsupported specifier.');
     const versions = await progress(`Looking up public versions of ${spec.name}`, signal => publishedVersions(spec.name, signal));
     if (!versions) return;
     const candidates = candidateVersions(versions, occurrence.version, spec.range);
@@ -197,6 +199,7 @@ export function registerWorkflows(context: vscode.ExtensionContext, service: Ser
       const spec = registrySpec(declaration.name, declaration.spec);
       return spec ? [{ label: declaration.name, description: declaration.spec, spec }] : [];
     });
+    if (!declarations.length) throw new Error('No supported dependency declarations were found in this manifest.');
     const pick = await vscode.window.showQuickPick(declarations, { placeHolder: 'Choose a declaration to check against the public npm registry and OSV' });
     if (!pick) return;
     const versions = await progress(`Checking published versions of ${pick.spec.name}`, signal => publishedVersions(pick.spec.name, signal, { includeDeprecated: true }));

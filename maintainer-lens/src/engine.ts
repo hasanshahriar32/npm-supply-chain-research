@@ -1,6 +1,6 @@
 import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser';
 import { posix } from 'node:path';
-import { satisfies, valid, validRange } from 'semver';
+import { intersects, satisfies, valid, validRange } from 'semver';
 import type { ThreatContext } from './threat-context';
 
 export const groups = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
@@ -10,7 +10,7 @@ export type Subject = { name: string; version: string };
 export type Declaration = { group: Group; name: string; spec: string; offset: number; length: number; valueOffset: number; valueLength: number };
 export type Manifest = { value: JsonObject; declarations: Declaration[] };
 export type Occurrence = Subject & { location: string; publicRegistry: boolean };
-export type Edge = { from: string; to: string; name: string; spec: string };
+export type Edge = { from: string; to: string; name: string; spec: string; overriddenFrom?: string };
 export type Issue = { from: string; name?: string; reason: string };
 export type Graph = {
   importer: string;
@@ -134,14 +134,144 @@ export function registrySpec(name: string, spec: string): { name: string; range:
   let range = spec;
   if (spec.startsWith('npm:')) {
     const alias = spec.slice(4);
-    const separator = alias.lastIndexOf('@');
-    if (separator <= 0) return undefined;
-    canonical = alias.slice(0, separator);
-    range = alias.slice(separator + 1);
+    const afterScope = alias.startsWith('@') ? alias.indexOf('/') : 0;
+    if (alias.startsWith('@') && afterScope <= 1) return undefined;
+    const separator = alias.indexOf('@', afterScope + 1);
+    canonical = separator === -1 ? alias : alias.slice(0, separator);
+    range = separator === -1 ? '*' : alias.slice(separator + 1);
   }
   return validPackageName(name) && validPackageName(canonical) && range.trim() !== '' && validRange(range)
     ? { name: canonical, range }
     : undefined;
+}
+
+type OverrideNode = {
+  id: number;
+  parent?: OverrideNode;
+  name: string;
+  key: string;
+  keySpec: string;
+  value: string;
+  children: Map<string, OverrideNode>;
+};
+
+function splitOverrideKey(key: string): { name: string; keySpec: string } | undefined {
+  const afterScope = key.startsWith('@') ? key.indexOf('/') : 0;
+  if (key.startsWith('@') && afterScope <= 1) return undefined;
+  const separator = key.indexOf('@', afterScope + 1);
+  const name = separator === -1 ? key : key.slice(0, separator);
+  const rawSpec = separator === -1 ? '*' : key.slice(separator + 1);
+  if (!validPackageName(name)) return undefined;
+  const keySpec = rawSpec === '' ? '*' : rawSpec;
+  if (keySpec !== '*' && !validRange(keySpec)) return undefined;
+  return { name, keySpec };
+}
+
+function validOverrideValue(name: string, value: string): boolean {
+  if (value === '*') return true;
+  if (value.startsWith('$')) return validPackageName(value.slice(1));
+  return registrySpec(name, value) !== undefined;
+}
+
+function parseOverrides(raw: unknown): { ok: true; root?: OverrideNode } | { ok: false } {
+  if (raw === undefined) return { ok: true, root: undefined };
+  const object = asObject(raw);
+  if (!object) return { ok: false };
+  if (!Object.keys(object).length) return { ok: true, root: undefined };
+  let nextId = 0;
+  function build(entry: unknown, key: string, parent?: OverrideNode): OverrideNode | undefined {
+    let parsedKey = { name: '', keySpec: '*' };
+    if (parent) {
+      const split = splitOverrideKey(key);
+      if (!split) return undefined;
+      parsedKey = split;
+    }
+    let value = parsedKey.keySpec;
+    let childrenEntries: [string, unknown][] = [];
+    if (typeof entry === 'string') {
+      if (!parent) return undefined;
+      value = entry === '' ? '*' : entry;
+    } else {
+      const map = asObject(entry);
+      if (!map) return undefined;
+      if (Object.hasOwn(map, '.')) {
+        if (!parent || typeof map['.'] !== 'string') return undefined;
+        value = map['.'] === '' ? '*' : map['.'];
+      }
+      childrenEntries = Object.entries(map).filter(([childKey]) => childKey !== '.');
+    }
+    if (parent && !validOverrideValue(parsedKey.name, value)) return undefined;
+    const node: OverrideNode = { id: nextId++, parent, name: parsedKey.name, key, keySpec: parsedKey.keySpec, value, children: new Map() };
+    for (const [childKey, childRaw] of childrenEntries) {
+      const child = build(childRaw, childKey, node);
+      if (!child) return undefined;
+      node.children.set(child.key, child);
+    }
+    return node;
+  }
+  const root = build(object, '');
+  return root ? { ok: true, root } : { ok: false };
+}
+
+function overrideRuleset(node: OverrideNode): Map<string, OverrideNode> {
+  const rules = new Map<string, OverrideNode>();
+  for (let current: OverrideNode | undefined = node; current; current = current.parent) {
+    for (const child of current.children.values()) if (!rules.has(child.key)) rules.set(child.key, child);
+    if (current.parent && !rules.has(current.key)) rules.set(current.key, current);
+  }
+  return rules;
+}
+
+function matchOverrideRule(node: OverrideNode, name: string, nominalCoord?: { name: string; range: string }): OverrideNode {
+  for (const rule of overrideRuleset(node).values()) {
+    if (rule.name !== name) continue;
+    if (rule.keySpec === '*') return rule;
+    if (nominalCoord && intersects(nominalCoord.range, rule.keySpec)) return rule;
+  }
+  return node;
+}
+
+function isOverrideAncestor(ancestor: OverrideNode, descendant: OverrideNode): boolean {
+  for (let current: OverrideNode | undefined = descendant; current; current = current.parent) {
+    if (current === ancestor) return true;
+  }
+  return false;
+}
+
+function haveConflictingOverrides(first: OverrideNode, second: OverrideNode): boolean {
+  const leftRules = overrideRuleset(first);
+  const rightRules = overrideRuleset(second);
+  for (const [key, left] of leftRules) {
+    const right = rightRules.get(key);
+    if (!right || left === right) continue;
+    if (left.value === '*' || right.value === '*' || left.value.startsWith('$') || right.value.startsWith('$')) continue;
+    const leftSpec = registrySpec(left.name, left.value);
+    const rightSpec = registrySpec(right.name, right.value);
+    if (leftSpec && rightSpec && (leftSpec.name !== rightSpec.name || !intersects(leftSpec.range, rightSpec.range))) return true;
+  }
+  return false;
+}
+
+function mergeOverrideSet(first: OverrideNode, second: OverrideNode): OverrideNode | undefined {
+  if (isOverrideAncestor(first, second)) return second;
+  if (isOverrideAncestor(second, first)) return first;
+  if (haveConflictingOverrides(first, second)) return undefined;
+  const firstAncestors = new Set<OverrideNode>();
+  for (let current: OverrideNode | undefined = first; current; current = current.parent) firstAncestors.add(current);
+  for (let current: OverrideNode | undefined = second; current; current = current.parent) {
+    if (firstAncestors.has(current)) return current;
+  }
+  return undefined;
+}
+
+function resolveOverrideRef(ref: string, rootValue: JsonObject, fromRecord: JsonObject): string | undefined {
+  for (const source of [rootValue, fromRecord]) {
+    for (const group of ['devDependencies', 'optionalDependencies', 'dependencies', 'peerDependencies'] as const) {
+      const map = dependencyMap(source[group]);
+      if (map && Object.hasOwn(map, ref)) return map[ref] as string;
+    }
+  }
+  return undefined;
 }
 
 export function resolveNpm(manifest: Manifest, input: unknown, importer = '', rootManifest = manifest): Graph {
@@ -158,23 +288,35 @@ export function resolveNpm(manifest: Manifest, input: unknown, importer = '', ro
   const start = packages && Object.hasOwn(packages, importer) && asObject(packages[importer]);
   if (!packages || !lockedRoot || !start || start.link) return unavailable('The lockfile has no record for this manifest.');
   if (importer && !isDeclaredWorkspace(importer, rootManifest.value, lockedRoot)) return unavailable('The parent manifest and lockfile do not confirm this npm workspace.');
-  const overrides = rootManifest.value.overrides;
-  if (overrides !== undefined && (!asObject(overrides) || Object.keys(asObject(overrides)!).length)) {
-    return unavailable('Projects with npm overrides are outside the current resolver scope.');
-  }
+  const parsedOverrides = parseOverrides(rootManifest.value.overrides);
+  if (!parsedOverrides.ok) return unavailable('Projects with unsupported npm overrides are outside the current resolver scope.');
   if (['name', 'version'].some(key => start[key] !== undefined && manifest.value[key] !== start[key]) ||
       !groups.every(group => sameDeclarations(manifest.value[group], start[group]))) {
     return unavailable('The manifest and lockfile disagree. Findings will refresh when they match.');
   }
 
-  const queue = [importer];
-  const seen = new Set(queue);
-  for (const from of queue) {
+  const rootOverrideSet = parsedOverrides.root;
+  const edgeByKey = new Map<string, Edge>();
+  const edgeIssues = new Map<string, Issue>();
+  const generalIssues = new Map<string, Issue>();
+  const nodeState = new Map<string, { isProd: boolean; overrideSet?: OverrideNode }>([[importer, { isProd: true, overrideSet: rootOverrideSet }]]);
+  const queue: string[] = [importer];
+  const queued = new Set<string>(queue);
+
+  function addGeneralIssue(from: string, reason: string, name?: string): void {
+    const key = `${from}\0${name ?? ''}\0${reason}`;
+    if (!generalIssues.has(key)) generalIssues.set(key, name ? { from, name, reason } : { from, reason });
+  }
+
+  for (let index = 0; index < queue.length; index++) {
+    const from = queue[index];
+    queued.delete(from);
+    const { isProd: fromIsProd, overrideSet } = nodeState.get(from)!;
     const record = asObject(packages[from])!;
     const activeGroups = from === importer ? groups : groups.filter(group => group !== 'devDependencies');
     const maps = new Map(activeGroups.map(group => [group, dependencyMap(record[group])]));
     if ([...maps.values()].some(map => !map)) {
-      graph.issues.push({ from, reason: 'Invalid dependency declarations in the lockfile.' });
+      addGeneralIssue(from, 'Invalid dependency declarations in the lockfile.');
       continue;
     }
     const optional = maps.get('optionalDependencies')!;
@@ -182,40 +324,118 @@ export function resolveNpm(manifest: Manifest, input: unknown, importer = '', ro
     const dependencies = maps.get('dependencies')!;
     const development = maps.get('devDependencies') ?? {};
     for (const name of new Set([...Object.keys(optional), ...Object.keys(peer)])) {
-      graph.issues.push({ from, name, reason: 'Optional or peer dependency paths are outside the current resolver scope.' });
+      addGeneralIssue(from, 'Optional or peer dependency paths are outside the current resolver scope.', name);
     }
     const supported = Object.entries({ ...development, ...dependencies }).sort(([a], [b]) => a.localeCompare(b, 'en'));
     for (const [name, spec] of supported) {
       if (Object.hasOwn(optional, name) || Object.hasOwn(peer, name)) continue;
+      const issueKey = `${from}\0${name}`;
       if (Object.hasOwn(development, name) && Object.hasOwn(dependencies, name)) {
-        graph.issues.push({ from, name, reason: 'This dependency is declared in both production and development groups.' });
+        edgeIssues.set(issueKey, { from, name, reason: 'This dependency is declared in both production and development groups.' });
         continue;
       }
-      const coordinate = registrySpec(name, spec as string);
-      const location = coordinate && resolveLocation(packages, from, name);
+      const nominalSpec = spec as string;
+      const nominalCoord = registrySpec(name, nominalSpec);
+      const location = nominalCoord && resolveLocation(packages, from, name);
       const target = location && asObject(packages[location]);
-      if (!coordinate || !location || !target) {
-        graph.issues.push({ from, name, reason: coordinate ? 'No matching lockfile location.' : 'Unsupported dependency specifier.' });
+      if (!nominalCoord || !location || !target) {
+        edgeIssues.set(issueKey, { from, name, reason: nominalCoord ? 'No matching lockfile location.' : 'Unsupported dependency specifier.' });
         continue;
       }
+
+      const edgeIsProd = from === importer ? Object.hasOwn(dependencies, name) : fromIsProd;
+      const matchedRule = overrideSet ? matchOverrideRule(overrideSet, name, nominalCoord) : undefined;
+      const ruleApplies = !!matchedRule && matchedRule.parent !== undefined && matchedRule.name === name && matchedRule.value !== '*' && !target.inBundle;
+      let effectiveSpec = nominalSpec;
+      let effectiveCoord = nominalCoord;
+      if (ruleApplies) {
+        const resolvedOverride = matchedRule.value.startsWith('$')
+          ? resolveOverrideRef(matchedRule.value.slice(1), rootManifest.value, record)
+          : matchedRule.value;
+        const parsedOverride = resolvedOverride !== undefined ? registrySpec(name, resolvedOverride) : undefined;
+        if (!parsedOverride) {
+          edgeIssues.set(issueKey, { from, name, reason: 'Unresolvable or unsupported npm override specifier.' });
+          continue;
+        }
+        if (from === '' && !matchedRule.value.startsWith('$') && resolvedOverride !== nominalSpec) {
+          edgeIssues.set(issueKey, { from, name, reason: 'Override conflicts with a direct root dependency.' });
+          continue;
+        }
+        effectiveSpec = resolvedOverride!;
+        effectiveCoord = parsedOverride;
+      }
+
       const version = target.version;
-      if (target.link || target.inBundle || target.extraneous || target.optional || target.devOptional ||
-          (from === importer && Object.hasOwn(dependencies, name) && target.dev) ||
-          ['os', 'cpu', 'libc'].some(key => target[key] !== undefined) ||
-          (target.name !== undefined && target.name !== coordinate.name) ||
-          (coordinate.name !== name && target.name !== coordinate.name) ||
-          typeof version !== 'string' || !valid(version) || !satisfies(version, coordinate.range)) {
-        graph.issues.push({ from, name, reason: 'The locked version or dependency placement is unsupported or inconsistent.' });
+      const badScope = target.link || target.inBundle || target.extraneous || target.optional ||
+        (edgeIsProd && (target.dev || target.devOptional)) ||
+        ['os', 'cpu', 'libc'].some(key => target[key] !== undefined);
+      const matchesEffective = typeof version === 'string' && valid(version) &&
+        (target.name === undefined || target.name === effectiveCoord.name) &&
+        (effectiveCoord.name === name || target.name === effectiveCoord.name) &&
+        satisfies(version, effectiveCoord.range);
+      const matchesNonOverriddenBranch = ruleApplies && matchedRule.keySpec !== '*' && typeof version === 'string' && valid(version) &&
+        (target.name === undefined || target.name === nominalCoord.name) &&
+        (nominalCoord.name === name || target.name === nominalCoord.name) &&
+        satisfies(version, nominalCoord.range) && !satisfies(version, matchedRule.keySpec);
+
+      if (badScope || typeof version !== 'string' || !valid(version) || (!matchesEffective && !matchesNonOverriddenBranch)) {
+        edgeIssues.set(issueKey, { from, name, reason: 'The locked version or dependency placement is unsupported or inconsistent.' });
         continue;
       }
-      graph.edges.push({ from, to: location, name, spec: spec as string });
-      if (!seen.has(location)) {
-        seen.add(location);
+
+      edgeIssues.delete(issueKey);
+      const activeCoord = matchesEffective ? effectiveCoord : nominalCoord;
+      const activeSpec = matchesEffective ? effectiveSpec : nominalSpec;
+      const edge: Edge = activeSpec !== nominalSpec
+        ? { from, to: location, name, spec: activeSpec, overriddenFrom: nominalSpec }
+        : { from, to: location, name, spec: activeSpec };
+      edgeByKey.set(`${from}\0${location}\0${name}`, edge);
+
+      const nextOverrideSet = matchedRule ?? overrideSet;
+      const existing = nodeState.get(location);
+      if (!existing) {
+        nodeState.set(location, { isProd: edgeIsProd, overrideSet: nextOverrideSet });
+        graph.occurrences.set(location, { name: activeCoord.name, version, location, publicRegistry: publicTarball(activeCoord.name, version, target.resolved) });
         queue.push(location);
-        graph.occurrences.set(location, { name: coordinate.name, version, location, publicRegistry: publicTarball(coordinate.name, version, target.resolved) });
+        queued.add(location);
+      } else {
+        if (graph.occurrences.get(location)?.name !== activeCoord.name) {
+          graph.occurrences.set(location, { name: activeCoord.name, version, location, publicRegistry: publicTarball(activeCoord.name, version, target.resolved) });
+        }
+        let shouldRevisit = false;
+        let updatedProd = existing.isProd;
+        let updatedOverride = existing.overrideSet;
+        if (edgeIsProd && !existing.isProd) {
+          updatedProd = true;
+          shouldRevisit = true;
+        }
+        if (existing.overrideSet && nextOverrideSet && existing.overrideSet !== nextOverrideSet) {
+          const merged = mergeOverrideSet(existing.overrideSet, nextOverrideSet);
+          if (!merged) {
+            const targetHasDeps = groups.some(group => {
+              const map = dependencyMap(target[group]);
+              return map && Object.keys(map).length > 0;
+            });
+            if (targetHasDeps) {
+              addGeneralIssue(location, 'Conflicting npm overrides on shared dependency.');
+            }
+          } else if (merged !== existing.overrideSet) {
+            updatedOverride = merged;
+            shouldRevisit = true;
+          }
+        }
+        if (shouldRevisit) {
+          nodeState.set(location, { isProd: updatedProd, overrideSet: updatedOverride });
+          if (!queued.has(location)) {
+            queue.push(location);
+            queued.add(location);
+          }
+        }
       }
     }
   }
+  graph.edges = [...edgeByKey.values()];
+  graph.issues = [...generalIssues.values(), ...edgeIssues.values()];
   graph.status = graph.issues.length ? 'partial' : 'complete';
   return graph;
 }
