@@ -9,7 +9,7 @@ export type JsonObject = Record<string, unknown>;
 export type Subject = { name: string; version: string };
 export type Declaration = { group: Group; name: string; spec: string; offset: number; length: number; valueOffset: number; valueLength: number };
 export type Manifest = { value: JsonObject; declarations: Declaration[] };
-export type Occurrence = Subject & { location: string; publicRegistry: boolean };
+export type Occurrence = Subject & { location: string; publicRegistry: boolean; hasInstallScript?: boolean; deprecated?: string };
 export type Edge = { from: string; to: string; name: string; spec: string; overriddenFrom?: string };
 export type Issue = { from: string; name?: string; reason: string };
 export type Graph = {
@@ -274,6 +274,13 @@ function resolveOverrideRef(ref: string, rootValue: JsonObject, fromRecord: Json
   return undefined;
 }
 
+function buildOccurrence(name: string, version: string, location: string, target: JsonObject): Occurrence {
+  const occurrence: Occurrence = { name, version, location, publicRegistry: publicTarball(name, version, target.resolved) };
+  if (target.hasInstallScript === true) occurrence.hasInstallScript = true;
+  if (typeof target.deprecated === 'string' && target.deprecated.trim()) occurrence.deprecated = target.deprecated.trim().slice(0, 240);
+  return occurrence;
+}
+
 export function resolveNpm(manifest: Manifest, input: unknown, importer = '', rootManifest = manifest): Graph {
   const graph: Graph = { importer, status: 'unavailable', occurrences: new Map(), edges: [], issues: [] };
   function unavailable(reason: string): Graph {
@@ -395,12 +402,12 @@ export function resolveNpm(manifest: Manifest, input: unknown, importer = '', ro
       const existing = nodeState.get(location);
       if (!existing) {
         nodeState.set(location, { isProd: edgeIsProd, overrideSet: nextOverrideSet });
-        graph.occurrences.set(location, { name: activeCoord.name, version, location, publicRegistry: publicTarball(activeCoord.name, version, target.resolved) });
+        graph.occurrences.set(location, buildOccurrence(activeCoord.name, version, location, target));
         queue.push(location);
         queued.add(location);
       } else {
         if (graph.occurrences.get(location)?.name !== activeCoord.name) {
-          graph.occurrences.set(location, { name: activeCoord.name, version, location, publicRegistry: publicTarball(activeCoord.name, version, target.resolved) });
+          graph.occurrences.set(location, buildOccurrence(activeCoord.name, version, location, target));
         }
         let shouldRevisit = false;
         let updatedProd = existing.isProd;

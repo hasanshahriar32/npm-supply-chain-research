@@ -143,20 +143,24 @@ export function registerWorkflows(context: vscode.ExtensionContext, service: Ser
     }
   });
 
-  command('reviewUpgrade', async target => {
+  command('reviewUpgrade', async (target, preferredNames?: unknown) => {
     assertTrusted();
     const document = manifestDocument(target);
     const original = document.getText();
     const documentVersion = document.version;
     const { manifest, graph } = graphFrom(await service.readInputs(document));
     if (graph.status === 'unavailable') throw new Error(graph.issues[0].reason);
-    const eligible = manifest.declarations.flatMap(declaration => {
+    const preferred = Array.isArray(preferredNames) ? new Set(preferredNames.filter((item): item is string => typeof item === 'string')) : undefined;
+    const allEligible = manifest.declarations.flatMap(declaration => {
       const edge = graph.edges.find(item => item.from === graph.importer && item.name === declaration.name);
       const occurrence = edge && graph.occurrences.get(edge.to);
       return occurrence?.publicRegistry ? [{ label: declaration.name, description: `Locked ${occurrence.version}`, declaration, occurrence }] : [];
     });
+    const eligible = preferred?.size ? allEligible.filter(item => preferred.has(item.label)) : allEligible;
     if (!eligible.length) throw new Error('No direct public npm dependencies are available to review.');
-    const picked = await vscode.window.showQuickPick(eligible, { placeHolder: 'Choose a direct public dependency to check with npm and OSV' });
+    const picked = eligible.length === 1 && preferred?.size
+      ? eligible[0]
+      : await vscode.window.showQuickPick(eligible, { placeHolder: 'Choose a direct public dependency to check with npm and OSV' });
     if (!picked) return;
     const { declaration, occurrence } = picked;
     const spec = registrySpec(declaration.name, declaration.spec);

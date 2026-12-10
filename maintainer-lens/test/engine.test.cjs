@@ -30,10 +30,44 @@ test('retains two paths converging on the same occurrence and attributes it to b
   assert.equal(publicSubjects(graph).length, 3);
   assert.deepEqual(rows.map(row => row.findings[0].path.map(edge => edge.name)), [['alpha', 'common'], ['beta', 'common']]);
   assert.deepEqual(rows.map(row => [row.checked, row.unchecked]), [[1, 1], [1, 1]]);
-  const view = buildPathModel(graph, rows);
+  const view = buildPathModel(graph, rows, checks, 'app@1.0.0');
   assert.equal(view.omitted, 0);
+  assert.equal(view.totalOccurrences, 3);
+  assert.equal(view.checkedCount, 1);
+  assert.equal(view.uncheckedCount, 2);
+  assert.equal(view.findingCount, 1);
   assert.equal(view.edges.filter(edge => edge.highlighted).length, 4);
-  assert.deepEqual(view.nodes.filter(node => node.kind === 'finding').map(node => node.label), ['common@1.0.0']);
+  const findingNode = view.nodes.find(node => node.kind === 'finding');
+  assert.equal(findingNode.label, 'common@1.0.0');
+  assert.deepEqual(findingNode.introducers, ['alpha', 'beta']);
+  assert.equal(findingNode.paths.length, 2);
+  assert.equal(findingNode.isHub, true);
+  assert.ok(findingNode.cautions.some(caution => caution.kind === 'advisory'));
+  assert.ok(findingNode.cautions.some(caution => caution.kind === 'hub'));
+});
+
+test('captures install script, deprecated, and hub caution signals in path model', () => {
+  const root = { name: 'app', dependencies: { alpha: '^1.0.0', beta: '^1.0.0' } };
+  const lock = locked(root, {
+    'node_modules/alpha': published('alpha', '1.0.0', { dependencies: { nativeTool: '1.0.0', legacy: '1.0.0' } }),
+    'node_modules/beta': published('beta', '1.0.0', { dependencies: { legacy: '1.0.0' } }),
+    'node_modules/nativeTool': published('nativeTool', '1.0.0', { hasInstallScript: true }),
+    'node_modules/legacy': published('legacy', '1.0.0', { deprecated: 'Use replacement-pkg instead' }),
+  });
+  const manifest = document(root);
+  const graph = resolveNpm(manifest, lock);
+  const view = buildPathModel(graph, analyze(manifest, graph, new Map()), new Map(), 'app@1.0.0');
+  assert.equal(view.installScriptCount, 1);
+  assert.equal(view.deprecatedCount, 1);
+  assert.equal(view.sharedHubCount, 1);
+  const scriptNode = view.nodes.find(node => node.name === 'nativeTool');
+  assert.equal(scriptNode.hasInstallScript, true);
+  assert.ok(scriptNode.cautions.some(caution => caution.kind === 'script'));
+  const legacyNode = view.nodes.find(node => node.name === 'legacy');
+  assert.equal(legacyNode.deprecated, 'Use replacement-pkg instead');
+  assert.equal(legacyNode.isHub, true);
+  assert.ok(legacyNode.cautions.some(caution => caution.kind === 'deprecated'));
+  assert.ok(legacyNode.cautions.some(caution => caution.kind === 'hub'));
 });
 
 test('uses the closest locked version and keeps a different hoisted version distinct', () => {

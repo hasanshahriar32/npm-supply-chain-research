@@ -9,7 +9,7 @@ import { registerWorkflows } from './workflow-ui';
 import type { CapturedInputs } from './workflows';
 import { cveIds, fetchThreatContext, type ThreatContext } from './threat-context';
 
-type Scan = { lock: vscode.Uri; graph: Graph; rows: DeclarationResult[]; previous?: Map<string, DeclarationResult>; checks: AdvisoryCheck[]; manifestHash: string; lockHash: string; rootManifestHash: string };
+type Scan = { documentUri: string; projectTitle?: string; lock: vscode.Uri; graph: Graph; rows: DeclarationResult[]; previous?: Map<string, DeclarationResult>; checks: AdvisoryCheck[]; checksMap: Map<string, AdvisoryCheck>; manifestHash: string; lockHash: string; rootManifestHash: string };
 type State = { scan: Scan } | { message: string };
 const manifestName = 'package.json';
 const lockName = 'package-lock.json';
@@ -71,12 +71,21 @@ function declarationKey(row: DeclarationResult): string {
 
 function advisoryLabel(row: DeclarationResult): string {
   const worst = row.findings[0]?.advisory;
-  if (!worst) return row.issues.length ? 'Unresolved path' : row.unchecked ? 'Unchecked' : '';
+  if (!worst) {
+    if (row.unchecked && !row.checked) return `Unchecked (${row.unchecked} pkg${row.unchecked === 1 ? '' : 's'})`;
+    if (row.issues.length) {
+      const optionalOnly = row.issues.every(issue => issue.reason.startsWith('Optional or peer'));
+      if (row.checked && optionalOnly) return `Checked (${row.checked}) · ${row.issues.length} optional/peer skipped`;
+      return optionalOnly ? `${row.issues.length} optional/peer skipped` : `Partial path (${row.issues.length} issue${row.issues.length === 1 ? '' : 's'})`;
+    }
+    return '';
+  }
   const count = new Set(row.findings.map(item => item.advisory.id)).size;
   const label = `${severity(worst.score)}${worst.score === undefined ? '' : ` ${worst.score.toFixed(1)}`}`;
   const relation = row.findings.every(item => item.path.length === 1) ? 'direct' : row.findings.some(item => item.path.length === 1) ? 'direct + transitive' : 'transitive';
   const knownExploited = row.findings.some(finding => finding.advisory.threat?.some(signal => signal.context.kev));
-  return `${label} · ${count} ${relation}${knownExploited ? ' · known exploited' : ''}${row.unchecked || row.issues.length ? ' · partial' : ''}`;
+  const gap = row.unchecked ? ` · ${row.unchecked} unchecked` : row.issues.length ? ` · ${row.issues.length} skipped` : '';
+  return `${label} · ${count} ${relation}${knownExploited ? ' · known exploited' : ''}${gap}`;
 }
 
 function rowLines(row: DeclarationResult): string[] {
@@ -111,7 +120,16 @@ async function openLockOccurrence(scan: Scan, location: string): Promise<void> {
   await vscode.window.showTextDocument(document, { selection: new vscode.Range(point, point), preview: true });
 }
 
-function openPathView(context: vscode.ExtensionContext, scan: Scan): void {
+function openPathView(
+  context: vscode.ExtensionContext,
+  initialScan: Scan,
+  actions: {
+    checkOnline(documentUri: string): Promise<void>;
+    enrichThreat(documentUri: string): Promise<void>;
+    reviewUpgrade(documentUri: string, introducers?: string[]): Promise<void>;
+  },
+  panels: Set<{ documentUri: string; update(scan: Scan): Promise<void> }>,
+): void {
   const assets = vscode.Uri.joinPath(context.extensionUri, 'dist');
   const panel = vscode.window.createWebviewPanel('maintainerLens.paths', 'Maintainer Lens: Dependency Paths', vscode.ViewColumn.Beside, {
     enableScripts: true, localResourceRoots: [assets], retainContextWhenHidden: false,
@@ -120,20 +138,47 @@ function openPathView(context: vscode.ExtensionContext, scan: Scan): void {
   const script = webview.asWebviewUri(vscode.Uri.joinPath(assets, 'path-view.js'));
   const css = webview.asWebviewUri(vscode.Uri.joinPath(assets, 'path-view.css'));
   const nonce = randomBytes(24).toString('hex');
-  const model = buildPathModel(scan.graph, scan.rows);
-  const nodeLocations = new Map(model.nodes.flatMap(node => node.location ? [[node.id, node.location] as const] : []));
+  let activeScan = initialScan;
+  let model = buildPathModel(activeScan.graph, activeScan.rows, activeScan.checksMap, activeScan.projectTitle);
+  let nodeLocations = new Map(model.nodes.flatMap(node => node.location ? [[node.id, node.location] as const] : []));
+  const handle = {
+    documentUri: initialScan.documentUri,
+    async update(nextScan: Scan) {
+      activeScan = nextScan;
+      model = buildPathModel(activeScan.graph, activeScan.rows, activeScan.checksMap, activeScan.projectTitle);
+      nodeLocations = new Map(model.nodes.flatMap(node => node.location ? [[node.id, node.location] as const] : []));
+      await webview.postMessage({ type: 'pathModel', model });
+    },
+  };
+  panels.add(handle);
   const subscription = webview.onDidReceiveMessage(async message => {
     if (message?.type === 'ready') {
       await webview.postMessage({ type: 'pathModel', model });
     } else if (message?.type === 'open' && typeof message.id === 'string') {
       const location = nodeLocations.get(message.id);
       if (!location) return;
-      try { await openLockOccurrence(scan, location); } catch (error) {
+      try { await openLockOccurrence(activeScan, location); } catch (error) {
         void vscode.window.showInformationMessage(error instanceof Error ? error.message : 'Could not open the lockfile entry.');
+      }
+    } else if (message?.type === 'checkOnline') {
+      try { await actions.checkOnline(activeScan.documentUri); } catch (error) {
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not complete OSV check.');
+      }
+    } else if (message?.type === 'enrichThreat') {
+      try { await actions.enrichThreat(activeScan.documentUri); } catch (error) {
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not refresh CVE context.');
+      }
+    } else if (message?.type === 'reviewUpgrade') {
+      const introducers = Array.isArray(message.introducers) ? message.introducers.filter((v: unknown): v is string => typeof v === 'string') : undefined;
+      try { await actions.reviewUpgrade(activeScan.documentUri, introducers); } catch (error) {
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not start upgrade review.');
       }
     }
   });
-  panel.onDidDispose(() => subscription.dispose());
+  panel.onDidDispose(() => {
+    panels.delete(handle);
+    subscription.dispose();
+  });
   webview.html = `<!doctype html>
 <html lang="en">
 <head>
@@ -145,23 +190,90 @@ function openPathView(context: vscode.ExtensionContext, scan: Scan): void {
 </head>
 <body>
   <header>
-    <div><h1>Dependency paths</h1><p id="project"></p></div>
-    <button id="fit">Fit paths</button>
+    <div class="title-block">
+      <h1>Dependency Safety Graph</h1>
+      <p id="project"></p>
+      <div id="stats" class="stats" aria-live="polite"></div>
+    </div>
+    <div class="toolbar">
+      <div class="mode-group" role="group" aria-label="Graph scope">
+        <button id="mode-cautions" class="mode">Caution paths</button>
+        <button id="mode-findings" class="mode" hidden>Findings only</button>
+        <button id="mode-branch" class="mode">Selected branch</button>
+        <button id="mode-all" class="mode">Overview</button>
+      </div>
+      <div class="zoom-group" role="group" aria-label="Zoom controls">
+        <button id="zoom-out" title="Zoom out">−</button>
+        <button id="zoom-reset" title="Reset to readable 100% zoom">100%</button>
+        <button id="zoom-in" title="Zoom in">+</button>
+        <button id="focus" title="Focus on selected node and its path">Focus path</button>
+        <button id="fit" title="Fit visible graph">Fit all</button>
+      </div>
+      <button id="check-osv" class="primary" hidden>Check with OSV</button>
+      <button id="enrich-threat" hidden>Refresh KEV &amp; EPSS</button>
+    </div>
   </header>
   <main>
+    <aside class="outline" aria-label="Security outline">
+      <div class="outline-head">
+        <h2>Security Outline</h2>
+        <input id="search" type="search" placeholder="Filter package or risk…" autocomplete="off">
+        <div class="chips" role="group" aria-label="Outline filter">
+          <button class="chip active" data-filter="all">All</button>
+          <button class="chip" data-filter="caution">Cautions</button>
+          <button class="chip" data-filter="finding">Findings</button>
+          <button class="chip" data-filter="script">Scripts</button>
+          <button class="chip" data-filter="hub">Hubs</button>
+        </div>
+      </div>
+      <ul id="outline-list" class="outline-list"></ul>
+    </aside>
     <section class="canvas" aria-label="Dependency graph">
-      <div class="legend"><span class="key">Dependency</span><span class="key finding">Advisory match</span><span class="key route">Path to a match</span></div>
+      <div class="legend">
+        <span class="key root">Project root</span>
+        <span class="key finding">Advisory match</span>
+        <span class="key script">Install script</span>
+        <span class="key deprecated">Deprecated</span>
+        <span class="key hub">Shared hub</span>
+        <span class="key clean">Checked · clean</span>
+        <span class="key unchecked">Unchecked</span>
+        <span class="key route">Active path</span>
+      </div>
       <div id="graph" aria-hidden="true"></div>
       <p id="notice" class="muted" aria-live="polite">Loading lockfile paths…</p>
     </section>
-    <aside aria-label="Package evidence">
-      <label for="occurrences">Inspect an occurrence</label>
-      <select id="occurrences"></select>
-      <h2 id="selection"></h2>
-      <div id="location" class="muted"></div>
-      <div id="scope" class="muted"></div>
-      <ul id="advisories"></ul>
-      <button id="open" disabled>Open lockfile entry</button>
+    <aside class="inspector" aria-label="Package caution and evidence">
+      <div class="card">
+        <div class="card-head">
+          <h2 id="selection"></h2>
+          <span id="badge" class="badge"></span>
+        </div>
+        <div id="location" class="mono muted"></div>
+        <div id="blast" class="muted"></div>
+        <div id="overrides" class="override-note" hidden></div>
+      </div>
+      <div id="cautions-section" class="section" hidden>
+        <h3>Why to be cautious &amp; future safety</h3>
+        <ul id="cautions-list" class="cautions-list"></ul>
+      </div>
+      <div id="paths-section" class="section" hidden>
+        <h3>Introduced via</h3>
+        <ul id="paths-list"></ul>
+      </div>
+      <div id="advisories-section" class="section" hidden>
+        <h3>Advisories</h3>
+        <ul id="advisories"></ul>
+      </div>
+      <div id="scope-section" class="section">
+        <h3>Lockfile coverage</h3>
+        <div id="scope" class="muted"></div>
+        <ul id="issues-list" class="muted"></ul>
+      </div>
+      <div class="actions">
+        <button id="branch-btn" disabled>Isolate branch</button>
+        <button id="upgrade-btn" disabled>Review upgrade</button>
+        <button id="open" disabled>Open lockfile entry</button>
+      </div>
     </aside>
   </main>
   <script nonce="${nonce}" src="${script}"></script>
@@ -177,6 +289,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const previousScans = new Map<string, Scan>();
   const live = new Map<string, AdvisoryCheck>();
   const threatSignals = new Map<string, ThreatContext>();
+  const pathPanels = new Set<{ documentUri: string; update(scan: Scan): Promise<void> }>();
   let snapshot = new Map<string, AdvisoryCheck>();
   let reportId = 0;
   let generation = 0;
@@ -227,7 +340,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const keys = new Set(publicSubjects(graph).map(subjectKey));
       const checks = new Map([...currentChecks()].filter(([key]) => keys.has(key)));
       const key = document.uri.toString();
-      const scan: Scan = { lock, graph, rows: analyze(manifest, graph, checks), checks: [...checks.values()], manifestHash: sha256(text), lockHash: sha256(lockText), rootManifestHash: sha256(rootText) };
+      const rawName = typeof manifest.value.name === 'string' ? manifest.value.name : undefined;
+      const rawVersion = typeof manifest.value.version === 'string' ? manifest.value.version : undefined;
+      const projectTitle = rawName ? `${rawName}${rawVersion ? `@${rawVersion}` : ''}${importer ? ` (${importer})` : ''}` : importer || 'Workspace root';
+      const scan: Scan = { documentUri: key, projectTitle, lock, graph, rows: analyze(manifest, graph, checks), checks: [...checks.values()], checksMap: checks, manifestHash: sha256(text), lockHash: sha256(lockText), rootManifestHash: sha256(rootText) };
       const prior = previousScans.get(key);
       if (graph.status === 'unavailable' && prior?.lockHash === scan.lockHash && prior.lock.toString() === lock.toString()) {
         scan.previous = new Map(prior.rows.filter(row => row.findings.length).map(row => [declarationKey(row), row]));
@@ -272,6 +388,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
           }
           diagnostics.set(document.uri, items);
+          if ('scan' in state && state.scan.graph.status !== 'unavailable') {
+            for (const panel of pathPanels) {
+              if (panel.documentUri === document.uri.toString()) void panel.update(state.scan);
+            }
+          }
         });
       }
     }, 180);
@@ -319,6 +440,55 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   async function loadSnapshot(uri: vscode.Uri): Promise<void> {
     if (uri.scheme !== 'file') throw new Error('Select a local JSON advisory snapshot.');
     snapshot = parseSnapshot(await readText(uri, snapshotLimit));
+  }
+
+  async function runOsvCheck(document: vscode.TextDocument): Promise<void> {
+    if (!vscode.workspace.isTrusted) throw new Error('Online advisory checks require a trusted workspace.');
+    if (onlineController) throw new Error('An online check is already in progress.');
+    const state = await stateFor(document);
+    if ('message' in state) throw new Error(state.message);
+    const subjects = publicSubjects(state.scan.graph);
+    if (!subjects.length) throw new Error(state.scan.graph.issues[0]?.reason ?? 'No exact versions with explicit public npm tarball evidence were found.');
+    const controller = new AbortController();
+    onlineController = controller;
+    try {
+      const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Checking ${subjects.length} public npm versions with OSV`, cancellable: true }, async (_, token) => {
+        const subscription = token.onCancellationRequested(() => controller.abort());
+        if (token.isCancellationRequested) controller.abort();
+        try { return await checkOsv(subjects, controller.signal); } finally { subscription.dispose(); }
+      });
+      for (const subject of subjects) live.delete(subjectKey(subject));
+      for (const record of result.checks) live.set(subjectKey(record.subject), record);
+      while (live.size > 10_000) live.delete(live.keys().next().value!);
+      refresh();
+      void vscode.window.showInformationMessage(`Maintainer Lens checked ${result.checks.length} public npm versions.${result.failed ? ` ${result.failed} online lookups failed.` : ''}`);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      onlineController = undefined;
+    }
+  }
+
+  async function runThreatEnrich(document: vscode.TextDocument): Promise<void> {
+    if (!vscode.workspace.isTrusted) throw new Error('Online threat context requires a trusted workspace.');
+    const state = await stateFor(document);
+    if ('message' in state) throw new Error(state.message);
+    const ids = cveIds(state.scan.checks.flatMap(check => check.advisories.flatMap(advisory => [advisory.id, ...advisory.aliases])));
+    if (!ids.length) throw new Error('Check dependencies for advisories with CVE identifiers first.');
+    const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Checking public CVE context with CISA and FIRST', cancellable: true }, async (_, token) => {
+      const controller = new AbortController();
+      const stop = token.onCancellationRequested(() => controller.abort());
+      if (token.isCancellationRequested) controller.abort();
+      try { return await fetchThreatContext(ids, controller.signal); } catch (error) {
+        if (!controller.signal.aborted) throw error;
+        return undefined;
+      } finally { stop.dispose(); }
+    });
+    if (!result) return;
+    for (const [id, signals] of result.context) threatSignals.set(id, signals);
+    while (threatSignals.size > 5000) threatSignals.delete(threatSignals.keys().next().value!);
+    refresh();
+    void vscode.window.showInformationMessage(`Checked context for ${result.checked} CVEs${result.checked < ids.length ? ` of ${ids.length}` : ''}.${result.unavailable.length ? ` Unavailable: ${result.unavailable.join(', ')}.` : ''}`);
   }
 
   const watch = vscode.workspace.createFileSystemWatcher('**/{package.json,package-lock.json,npm-shrinkwrap.json}');
@@ -404,7 +574,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const state = await stateFor(document);
       if ('message' in state) throw new Error(state.message);
       if (state.scan.graph.status === 'unavailable') throw new Error(state.scan.graph.issues[0]?.reason ?? 'Lockfile evidence is unavailable.');
-      openPathView(context, state.scan);
+      const resolveDoc = async (documentUri: string) => {
+        const target = vscode.workspace.textDocuments.find(item => item.uri.toString() === documentUri)
+          ?? await vscode.workspace.openTextDocument(vscode.Uri.parse(documentUri));
+        if (!isManifest(target)) throw new Error('The manifest is no longer open.');
+        return target;
+      };
+      openPathView(context, state.scan, {
+        checkOnline: async documentUri => runOsvCheck(await resolveDoc(documentUri)),
+        enrichThreat: async documentUri => runThreatEnrich(await resolveDoc(documentUri)),
+        reviewUpgrade: async (documentUri, introducers) => {
+          await vscode.commands.executeCommand('maintainerLens.reviewUpgrade', vscode.Uri.parse(documentUri), introducers);
+        },
+      }, pathPanels);
     })),
     vscode.commands.registerCommand('maintainerLens.showDeclaration', async (uri: vscode.Uri, version: number, offset: number) => {
       const document = uri && vscode.workspace.textDocuments.find(item => item.uri.toString() === uri.toString());
@@ -420,53 +602,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (!pick) return;
       await openLockOccurrence(scan, pick.description);
     })),
-    vscode.commands.registerCommand('maintainerLens.checkOnline', withManifest(async document => {
-      if (!vscode.workspace.isTrusted) throw new Error('Online advisory checks require a trusted workspace.');
-      if (onlineController) throw new Error('An online check is already in progress.');
-      const state = await stateFor(document);
-      if ('message' in state) throw new Error(state.message);
-      const subjects = publicSubjects(state.scan.graph);
-      if (!subjects.length) throw new Error(state.scan.graph.issues[0]?.reason ?? 'No exact versions with explicit public npm tarball evidence were found.');
-      const controller = new AbortController();
-      onlineController = controller;
-      try {
-        const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Checking ${subjects.length} public npm versions with OSV`, cancellable: true }, async (_, token) => {
-          const subscription = token.onCancellationRequested(() => controller.abort());
-          if (token.isCancellationRequested) controller.abort();
-          try { return await checkOsv(subjects, controller.signal); } finally { subscription.dispose(); }
-        });
-        for (const subject of subjects) live.delete(subjectKey(subject));
-        for (const record of result.checks) live.set(subjectKey(record.subject), record);
-        while (live.size > 10_000) live.delete(live.keys().next().value!);
-        refresh();
-        void vscode.window.showInformationMessage(`Maintainer Lens checked ${result.checks.length} public npm versions.${result.failed ? ` ${result.failed} online lookups failed.` : ''}`);
-      } catch (error) {
-        if (!controller.signal.aborted) throw error;
-      } finally {
-        onlineController = undefined;
-      }
-    })),
-    vscode.commands.registerCommand('maintainerLens.enrichThreatContext', withManifest(async document => {
-      if (!vscode.workspace.isTrusted) throw new Error('Online threat context requires a trusted workspace.');
-      const state = await stateFor(document);
-      if ('message' in state) throw new Error(state.message);
-      const ids = cveIds(state.scan.checks.flatMap(check => check.advisories.flatMap(advisory => [advisory.id, ...advisory.aliases])));
-      if (!ids.length) throw new Error('Check dependencies for advisories with CVE identifiers first.');
-      const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Checking public CVE context with CISA and FIRST', cancellable: true }, async (_, token) => {
-        const controller = new AbortController();
-        const stop = token.onCancellationRequested(() => controller.abort());
-        if (token.isCancellationRequested) controller.abort();
-        try { return await fetchThreatContext(ids, controller.signal); } catch (error) {
-          if (!controller.signal.aborted) throw error;
-          return undefined;
-        } finally { stop.dispose(); }
-      });
-      if (!result) return;
-      for (const [id, signals] of result.context) threatSignals.set(id, signals);
-      while (threatSignals.size > 5000) threatSignals.delete(threatSignals.keys().next().value!);
-      refresh();
-      void vscode.window.showInformationMessage(`Checked context for ${result.checked} CVEs${result.checked < ids.length ? ` of ${ids.length}` : ''}.${result.unavailable.length ? ` Unavailable: ${result.unavailable.join(', ')}.` : ''}`);
-    })),
+    vscode.commands.registerCommand('maintainerLens.checkOnline', withManifest(runOsvCheck)),
+    vscode.commands.registerCommand('maintainerLens.enrichThreatContext', withManifest(runThreatEnrich)),
     vscode.commands.registerCommand('maintainerLens.exportEvidence', withManifest(async document => {
       const state = await stateFor(document);
       if ('message' in state) throw new Error(state.message);
